@@ -1,0 +1,1709 @@
+import React, { useEffect, useRef } from 'react';
+import { Platform, View, Text, StyleSheet, Image as RNImage } from 'react-native';
+import { Colors } from '@/constants/colors';
+import CrownIcon from '@/components/CrownIcon';
+import { useGameplayVisuals } from '@/lib/gamification-api';
+
+const ARENA_BG_IMG = require('@/attached_assets/Basketball_Background_1777570978966.jpg');
+const HOOP_SPRITE_IMG = require('@/assets/images/hoop_sprite.png');
+const BALL_SPRITE_IMG = require('@/assets/images/hoop_basketball.png');
+const HOOP_LOGO_IMG = require('@/assets/hoop-it-up-logo.jpg');
+
+function getAssetUri(mod) {
+  // Depending on the Metro/Expo bundler config, `require('./image.png')` can
+  // resolve to either:
+  //   - a numeric asset id (then `resolveAssetSource` returns `{ uri, width, height }`)
+  //   - an already-resolved `{ uri, width, height }` object (newer Expo web /
+  //     Metro versions where image require returns the source object directly)
+  //   - a plain string URL
+  // Handle each case explicitly so we always return a usable URI on web. The
+  // previous version called `resolveAssetSource` first; if `mod` was already
+  // a `{ uri }` object, RN's resolver throws, the catch swallows it, and we
+  // returned `''` — which is what was leaving the sprite materials with no
+  // texture and rendering the play area as solid white boxes.
+  if (mod == null) return '';
+  if (typeof mod === 'string') return mod;
+  if (typeof mod === 'object' && typeof mod.uri === 'string' && mod.uri) {
+    return mod.uri;
+  }
+  try {
+    const src = RNImage.resolveAssetSource(mod);
+    return (src && src.uri) || '';
+  } catch (e) {
+    return '';
+  }
+}
+
+const HOOP_SPRITE_URI = getAssetUri(HOOP_SPRITE_IMG);
+const BALL_SPRITE_URI = getAssetUri(BALL_SPRITE_IMG);
+const HOOP_LOGO_URI = getAssetUri(HOOP_LOGO_IMG);
+
+// Calibration for the supplied hoop sprite image. Sets where the rim sits
+// relative to the bottom of the image, so we can size the sprite in world
+// units such that the visible rim matches the physics rim height.
+const HOOP_RIM_FRAC_FROM_BOTTOM = 0.575;
+const HOOP_IMAGE_ASPECT = 670 / 894;
+
+const hexToInt = (hex) => parseInt(String(hex).replace('#', ''), 16);
+const hexToRgba = (hex, alpha) => {
+  const v = String(hex).replace('#', '');
+  const r = parseInt(v.slice(0, 2), 16);
+  const g = parseInt(v.slice(2, 4), 16);
+  const b = parseInt(v.slice(4, 6), 16);
+  return `rgba(${r},${g},${b},${alpha})`;
+};
+const hexToRgbFloat = (hex) => {
+  const v = String(hex).replace('#', '');
+  return [
+    parseInt(v.slice(0, 2), 16) / 255,
+    parseInt(v.slice(2, 4), 16) / 255,
+    parseInt(v.slice(4, 6), 16) / 255,
+  ];
+};
+const shadeChannels = (hex, amt) => {
+  const v = String(hex).replace('#', '');
+  const clamp = (n) => Math.max(0, Math.min(255, n));
+  return [
+    clamp(parseInt(v.slice(0, 2), 16) + amt),
+    clamp(parseInt(v.slice(2, 4), 16) + amt),
+    clamp(parseInt(v.slice(4, 6), 16) + amt),
+  ];
+};
+const shadeHex = (hex, amt) => {
+  const [r, g, b] = shadeChannels(hex, amt);
+  return `rgb(${r},${g},${b})`;
+};
+const shadeRgba = (hex, amt, alpha) => {
+  const [r, g, b] = shadeChannels(hex, amt);
+  return `rgba(${r},${g},${b},${alpha})`;
+};
+const shadeInt = (hex, amt) => {
+  const [r, g, b] = shadeChannels(hex, amt);
+  return (r << 16) | (g << 8) | b;
+};
+
+const BRAND = {
+  bg: Colors.dark.background,
+  card: Colors.dark.card,
+  border: Colors.dark.border,
+  text: Colors.dark.text,
+  textMuted: Colors.dark.textMuted,
+  primary: Colors.primary,
+  gradientStart: Colors.gradientStart,
+  gradientEnd: Colors.gradientEnd,
+  gold: Colors.gold,
+  error: Colors.error,
+};
+
+const BRAND_FONT_DISPLAY = "'BebasNeue_400Regular', 'Bebas Neue', Impact, 'Arial Black', sans-serif";
+const BRAND_FONT_BODY = "'Montserrat_700Bold', 'Montserrat', system-ui, -apple-system, sans-serif";
+const BRAND_GRADIENT = `linear-gradient(90deg, ${BRAND.gradientStart} 0%, ${BRAND.gradientEnd} 100%)`;
+
+function Web3DBasketballGame() {
+  const containerRef = useRef(null);
+  const canvasRef = useRef(null);
+  const hudScoreRef = useRef(null);
+  const hudTimerRef = useRef(null);
+  const hudBestRef = useRef(null);
+  const hudStreakRef = useRef(null);
+  const celebrationRef = useRef(null);
+  const startScreenRef = useRef(null);
+  const gameOverScreenRef = useRef(null);
+  const gameOverScoreRef = useRef(null);
+  const gameOverBestRef = useRef(null);
+  const gameOverNewRef = useRef(null);
+  const pressureRef = useRef(null);
+  const powerBarFillRef = useRef(null);
+  const powerBarRef = useRef(null);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    const canvas = canvasRef.current;
+    if (!container || !canvas) return;
+
+    let cancelled = false;
+    let cleanupFns = [];
+    const pendingImportTimeouts = [];
+
+    (async () => {
+      // Dynamically import three with a few retries. The Metro/Expo dev
+      // server occasionally fails the first chunk request (especially on
+      // initial mount, before bundling has finished or after HMR). When
+      // that happens the entire setup below — including the start screen
+      // tap handlers — never runs, leaving "TAP TO START" inert. Retrying
+      // a handful of times with a short backoff makes the game robust to
+      // those transient failures.
+      let THREE = null;
+      const maxAttempts = 4;
+      for (let attempt = 1; attempt <= maxAttempts && !cancelled; attempt++) {
+        try {
+          THREE = await import('three');
+          break;
+        } catch (e) {
+          console.warn(`[BasketballGame3D] three import attempt ${attempt}/${maxAttempts} failed`, e);
+          if (attempt < maxAttempts) {
+            await new Promise((resolve) => {
+              const t = setTimeout(resolve, 250 * attempt);
+              pendingImportTimeouts.push(t);
+            });
+          }
+        }
+      }
+      if (cancelled) return;
+      if (!THREE) {
+        console.error('[BasketballGame3D] three import failed after retries — refresh the page to try again');
+        // Surface a visible hint in the start overlay so the user isn't
+        // left tapping a dead screen with no feedback.
+        try {
+          const startEl = startScreenRef.current;
+          if (startEl && !startEl.querySelector('[data-three-load-error]')) {
+            const note = window.document.createElement('div');
+            note.setAttribute('data-three-load-error', '1');
+            note.style.marginTop = '14px';
+            note.style.fontSize = '12px';
+            note.style.color = '#ff9b9b';
+            note.style.lineHeight = '1.4';
+            note.style.maxWidth = '300px';
+            note.style.textAlign = 'center';
+            note.textContent = 'Game assets failed to load. Please refresh the page.';
+            startEl.appendChild(note);
+          }
+        } catch (e) {}
+        return;
+      }
+
+      const renderer = new THREE.WebGLRenderer({
+        canvas,
+        antialias: true,
+        powerPreference: 'high-performance',
+        alpha: true,
+      });
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      renderer.setPixelRatio(dpr);
+      renderer.setClearColor(0x000000, 0);
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+      const scene = new THREE.Scene();
+
+      const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 100);
+      const camBaseY = 1.7;
+      const camBaseZ = 5.6;
+      camera.position.set(0, camBaseY, camBaseZ);
+      const camLookAt = new THREE.Vector3(0, 2.6, -2);
+      camera.lookAt(camLookAt);
+
+      const ambient = new THREE.AmbientLight(hexToInt(BRAND.text), 0.55);
+      scene.add(ambient);
+
+      const dirLight = new THREE.DirectionalLight(hexToInt(BRAND.text), 1.1);
+      dirLight.position.set(4, 9, 4);
+      dirLight.castShadow = true;
+      dirLight.shadow.mapSize.set(1024, 1024);
+      dirLight.shadow.camera.near = 1;
+      dirLight.shadow.camera.far = 25;
+      dirLight.shadow.camera.left = -8;
+      dirLight.shadow.camera.right = 8;
+      dirLight.shadow.camera.top = 8;
+      dirLight.shadow.camera.bottom = -8;
+      dirLight.shadow.bias = -0.0005;
+      scene.add(dirLight);
+
+      const hoopSpot = new THREE.SpotLight(hexToInt(BRAND.gradientStart), 1.7, 14, Math.PI / 5, 0.55, 1.2);
+      hoopSpot.position.set(0, 7, 1);
+      scene.add(hoopSpot);
+
+      const rimLight = new THREE.PointLight(hexToInt(BRAND.gradientEnd), 1.0, 8);
+      rimLight.position.set(0, 4, -1.2);
+      scene.add(rimLight);
+
+      const cyanAccent = new THREE.PointLight(hexToInt(BRAND.primary), 0.45, 12);
+      cyanAccent.position.set(-3.2, 3.6, 2);
+      scene.add(cyanAccent);
+
+      function loadTexture(uri) {
+        if (!uri || typeof window === 'undefined') return Promise.resolve(null);
+        return new Promise((resolve) => {
+          // Use a plain Image element instead of THREE.TextureLoader so we
+          // avoid forcing `crossOrigin="anonymous"`. Expo's dev asset URLs
+          // are same-origin and don't need (or always provide) explicit
+          // CORS headers, so requesting CORS causes the load to fail
+          // silently — leaving the sprite materials with no texture and
+          // rendering as white boxes. Plain same-origin Image loads are
+          // not tainted and upload to WebGL textures correctly.
+          const img = new window.Image();
+          img.decoding = 'async';
+          img.onload = () => {
+            try {
+              const tex = new THREE.Texture(img);
+              tex.colorSpace = THREE.SRGBColorSpace;
+              tex.anisotropy = 8;
+              tex.wrapS = THREE.ClampToEdgeWrapping;
+              tex.wrapT = THREE.ClampToEdgeWrapping;
+              tex.minFilter = THREE.LinearFilter;
+              tex.magFilter = THREE.LinearFilter;
+              tex.generateMipmaps = false;
+              tex.needsUpdate = true;
+              resolve(tex);
+            } catch (e) {
+              console.warn('[BasketballGame3D] Texture create failed:', uri, e);
+              resolve(null);
+            }
+          };
+          img.onerror = (e) => {
+            console.warn('[BasketballGame3D] Image load failed:', uri, e);
+            resolve(null);
+          };
+          img.src = uri;
+        });
+      }
+
+      const [hoopTex, ballTex] = await Promise.all([
+        loadTexture(HOOP_SPRITE_URI),
+        loadTexture(BALL_SPRITE_URI),
+      ]);
+      if (cancelled) {
+        try { if (hoopTex) hoopTex.dispose(); } catch (e) {}
+        try { if (ballTex) ballTex.dispose(); } catch (e) {}
+        try { renderer.dispose(); } catch (e) {}
+        try {
+          if (renderer.domElement && renderer.domElement.parentNode) {
+            renderer.domElement.parentNode.removeChild(renderer.domElement);
+          }
+        } catch (e) {}
+        return;
+      }
+
+      // Subtle floor shadow catcher so the ball's shadow has something to land on
+      // without competing with the arena photo's own court rendering.
+      const floorMat = new THREE.MeshBasicMaterial({
+        color: hexToInt(BRAND.bg),
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      });
+      const floor = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), floorMat);
+      floor.rotation.x = -Math.PI / 2;
+      scene.add(floor);
+
+      const RIM_RADIUS = 0.32;
+      const RIM_TUBE = 0.018;
+      const BALL_RADIUS = 0.18;
+
+      // Safety net: if a sprite texture failed to load, `THREE.SpriteMaterial`
+      // defaults to drawing a solid-white quad — which is exactly the bug
+      // task #808 fixed. Surface a single concise error and tint the failed
+      // sprite a debug-friendly magenta so the failure is visually obvious
+      // next time instead of silently rendering as a white box.
+      if (!hoopTex) console.error('[BasketballGame3D] Hoop sprite texture failed to load — falling back to magenta debug tint. URI was:', HOOP_SPRITE_URI);
+      if (!ballTex) console.error('[BasketballGame3D] Ball texture failed to load — falling back to magenta debug tint. URI was:', BALL_SPRITE_URI);
+
+      // Hoop sprite — replaces the previous backboard/rim/net/pole/arm meshes.
+      // The sprite is anchored at the bottom (center.y = 0) so that the foot of
+      // the hoop image always sits on the floor (y = 0) regardless of how the
+      // hoop moves. The sprite is sized in world units so that the visible rim
+      // in the image lines up with the physics rim height (hoopState.y).
+      const hoopMat = new THREE.SpriteMaterial({
+        map: hoopTex || null,
+        color: hoopTex ? 0xffffff : 0xff00ff,
+        transparent: true,
+        depthWrite: false,
+      });
+      const hoopSprite = new THREE.Sprite(hoopMat);
+      hoopSprite.center.set(0.5, 0);
+      scene.add(hoopSprite);
+
+      // Ball — a true 3D sphere mesh so the basketball reads as a real ball
+      // and its seams visibly tumble in world space during a shot. Uses a lit
+      // standard material so the scene's directional/spot/rim lights produce
+      // visible top-vs-bottom shading. If the basketball texture fails to
+      // load we fall back to a clearly non-white magenta debug tint, mirroring
+      // the safety net used for the hoop sprite (see task #808).
+      const ballMat = new THREE.MeshStandardMaterial({
+        map: ballTex || null,
+        color: ballTex ? 0xffffff : 0xff00ff,
+        roughness: 0.65,
+        metalness: 0.0,
+      });
+      const ball = new THREE.Mesh(new THREE.SphereGeometry(BALL_RADIUS, 32, 24), ballMat);
+      // No `castShadow` — the only floor in the scene is a transparent
+      // shadow-catcher with a `MeshBasicMaterial` that doesn't receive
+      // shadows. The floor shadow disc (`ballShadow`, below) handles the
+      // visible ground shadow.
+      scene.add(ball);
+
+      const ballShadow = new THREE.Mesh(
+        new THREE.CircleGeometry(BALL_RADIUS * 0.9, 24),
+        new THREE.MeshBasicMaterial({ color: hexToInt(BRAND.bg), transparent: true, opacity: 0.35 })
+      );
+      ballShadow.rotation.x = -Math.PI / 2;
+      ballShadow.position.y = 0.005;
+      scene.add(ballShadow);
+
+      const TRAIL_COUNT = 28;
+      const trailGeo = new THREE.BufferGeometry();
+      const trailPositions = new Float32Array(TRAIL_COUNT * 3);
+      const trailColors = new Float32Array(TRAIL_COUNT * 3);
+      const trailSizes = new Float32Array(TRAIL_COUNT);
+      for (let i = 0; i < TRAIL_COUNT; i++) {
+        trailPositions[i * 3] = 9999;
+        trailColors[i * 3] = 0.97; trailColors[i * 3 + 1] = 0.45; trailColors[i * 3 + 2] = 0.09;
+        trailSizes[i] = 0;
+      }
+      trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPositions, 3));
+      trailGeo.setAttribute('color', new THREE.BufferAttribute(trailColors, 3));
+      trailGeo.setAttribute('size', new THREE.BufferAttribute(trailSizes, 1));
+      const trailMat = new THREE.PointsMaterial({
+        size: 0.18,
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+        sizeAttenuation: true,
+        blending: THREE.AdditiveBlending,
+      });
+      const trail = new THREE.Points(trailGeo, trailMat);
+      scene.add(trail);
+      const trailHistory = [];
+
+      const PREVIEW_COUNT = 36;
+      const previewGeo = new THREE.BufferGeometry();
+      const previewPositions = new Float32Array(PREVIEW_COUNT * 3);
+      for (let i = 0; i < PREVIEW_COUNT * 3; i++) previewPositions[i] = 9999;
+      previewGeo.setAttribute('position', new THREE.BufferAttribute(previewPositions, 3));
+      const previewMat = new THREE.PointsMaterial({
+        size: 0.06,
+        color: hexToInt(BRAND.text),
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+        sizeAttenuation: true,
+      });
+      const previewPoints = new THREE.Points(previewGeo, previewMat);
+      scene.add(previewPoints);
+
+      const CONFETTI_MAX = 220;
+      const confettiGeo = new THREE.BufferGeometry();
+      const confPos = new Float32Array(CONFETTI_MAX * 3);
+      const confCol = new Float32Array(CONFETTI_MAX * 3);
+      for (let i = 0; i < CONFETTI_MAX * 3; i++) confPos[i] = 9999;
+      confettiGeo.setAttribute('position', new THREE.BufferAttribute(confPos, 3));
+      confettiGeo.setAttribute('color', new THREE.BufferAttribute(confCol, 3));
+      const confettiMat = new THREE.PointsMaterial({
+        size: 0.13,
+        vertexColors: true,
+        transparent: true,
+        opacity: 1,
+        depthWrite: false,
+        sizeAttenuation: true,
+      });
+      const confetti = new THREE.Points(confettiGeo, confettiMat);
+      scene.add(confetti);
+      const confettiList = [];
+      const confColors = [
+        hexToRgbFloat(BRAND.primary),
+        hexToRgbFloat(BRAND.gradientStart),
+        hexToRgbFloat(BRAND.gradientEnd),
+        hexToRgbFloat(BRAND.gold),
+        hexToRgbFloat(BRAND.text),
+      ];
+
+      const ballState = {
+        pos: new THREE.Vector3(0, 1.1, 4.0),
+        prevPos: new THREE.Vector3(0, 1.1, 4.0),
+        vel: new THREE.Vector3(),
+        startPos: new THREE.Vector3(0, 1.1, 4.0),
+        spinAxis: new THREE.Vector3(1, 0, 0),
+        spinSpeed: 0,
+        floorBounces: 0,
+      };
+      // Reusable quaternion for the per-frame incremental spin applied to the
+      // basketball mesh. Allocated once to avoid per-frame GC pressure.
+      const spinQuat = new THREE.Quaternion();
+      ball.position.copy(ballState.pos);
+
+      const hoopBase = { x: 0, z: -2.0, y: 3.05 };
+      const hoopState = { x: 0, z: -2.0, y: 3.05, baseX: 0, baseZ: -2.0, driftPhase: 0 };
+
+      // World-space height of the hoop sprite. Picked so that the rim drawn in
+      // the source image (HOOP_RIM_FRAC_FROM_BOTTOM up from the sprite's
+      // anchored bottom) lands exactly at hoopState.y, keeping the visible rim
+      // and the physics rim in sync.
+      const HOOP_SPRITE_HEIGHT = hoopBase.y / HOOP_RIM_FRAC_FROM_BOTTOM;
+      const HOOP_SPRITE_WIDTH = HOOP_SPRITE_HEIGHT * HOOP_IMAGE_ASPECT;
+      hoopSprite.scale.set(HOOP_SPRITE_WIDTH, HOOP_SPRITE_HEIGHT, 1);
+
+      function setHoopPosition(x, y, z) {
+        // Sprite is anchored at its bottom (center.y = 0), so positioning it at
+        // world y=0 keeps the foot of the hoop image glued to the floor line.
+        hoopSprite.position.set(x, 0, z);
+      }
+
+      setHoopPosition(hoopBase.x, hoopBase.y, hoopBase.z);
+
+      const game = {
+        state: 'start',
+        score: 0,
+        streak: 0,
+        timer: 60,
+        highScore: 0,
+        crossedRim: false,
+        celebration: null,
+        celebrationAge: 0,
+        shake: 0,
+        aimStart: null,
+        aimCurrent: null,
+        lastTime: performance.now(),
+      };
+      try { game.highScore = parseInt(localStorage.getItem('fr_hoops_highscore') || '0', 10) || 0; } catch (e) {}
+
+      let audioCtx = null;
+      const pendingTimeouts = [];
+      function getAudio() {
+        if (!audioCtx) {
+          try {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (AC) audioCtx = new AC();
+          } catch (e) {}
+        }
+        return audioCtx;
+      }
+      function playTone(freq, duration, type, volume) {
+        const ac = getAudio();
+        if (!ac) return;
+        try {
+          const osc = ac.createOscillator();
+          const gain = ac.createGain();
+          osc.type = type || 'sine';
+          osc.frequency.setValueAtTime(freq, ac.currentTime);
+          gain.gain.setValueAtTime(volume || 0.2, ac.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + duration);
+          osc.connect(gain).connect(ac.destination);
+          osc.start();
+          osc.stop(ac.currentTime + duration);
+        } catch (e) {}
+      }
+      function playSwoosh() {
+        const ac = getAudio();
+        if (!ac) return;
+        try {
+          const len = Math.floor(ac.sampleRate * 0.22);
+          const buf = ac.createBuffer(1, len, ac.sampleRate);
+          const data = buf.getChannelData(0);
+          for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+          const src = ac.createBufferSource();
+          src.buffer = buf;
+          const gain = ac.createGain();
+          gain.gain.value = 0.25;
+          const filter = ac.createBiquadFilter();
+          filter.type = 'highpass';
+          filter.frequency.value = 1200;
+          src.connect(filter).connect(gain).connect(ac.destination);
+          src.start();
+        } catch (e) {}
+      }
+      function playClank() { playTone(820, 0.09, 'square', 0.18); }
+      function playBuzzer() {
+        playTone(180, 0.7, 'sawtooth', 0.28);
+        const id = setTimeout(() => playTone(150, 0.5, 'sawtooth', 0.22), 60);
+        pendingTimeouts.push(id);
+      }
+
+      function updateHUD() {
+        if (hudScoreRef.current) hudScoreRef.current.textContent = String(game.score);
+        const t = Math.max(0, Math.ceil(game.timer));
+        if (hudTimerRef.current) {
+          hudTimerRef.current.textContent = `0:${t < 10 ? '0' + t : t}`;
+          const lowTime = game.timer <= 10;
+          const flash = lowTime && Math.floor(game.timer * 4) % 2 === 0;
+          hudTimerRef.current.style.color = lowTime ? (flash ? BRAND.error : shadeHex(BRAND.error, 80)) : BRAND.text;
+        }
+        if (hudBestRef.current) hudBestRef.current.textContent = 'BEST  ' + game.highScore;
+        if (hudStreakRef.current) {
+          if (game.streak >= 3) {
+            const mult = game.streak >= 5 ? 3 : 2;
+            hudStreakRef.current.style.display = 'inline-block';
+            hudStreakRef.current.textContent = `x${mult}  STREAK ${game.streak}`;
+            if (mult === 3) {
+              hudStreakRef.current.style.background = BRAND_GRADIENT;
+              hudStreakRef.current.style.WebkitBackgroundClip = 'text';
+              hudStreakRef.current.style.backgroundClip = 'text';
+              hudStreakRef.current.style.WebkitTextFillColor = 'transparent';
+              hudStreakRef.current.style.color = 'transparent';
+            } else {
+              hudStreakRef.current.style.background = 'transparent';
+              hudStreakRef.current.style.WebkitBackgroundClip = 'border-box';
+              hudStreakRef.current.style.backgroundClip = 'border-box';
+              hudStreakRef.current.style.WebkitTextFillColor = BRAND.primary;
+              hudStreakRef.current.style.color = BRAND.primary;
+            }
+          } else {
+            hudStreakRef.current.style.display = 'none';
+          }
+        }
+        if (pressureRef.current) {
+          const showPressure = game.timer <= 10 && (game.state === 'flying' || game.state === 'aiming');
+          pressureRef.current.style.opacity = showPressure ? String(0.45 + 0.25 * Math.sin(performance.now() / 120)) : '0';
+        }
+        if (startScreenRef.current) startScreenRef.current.style.display = game.state === 'start' ? 'flex' : 'none';
+        if (gameOverScreenRef.current) gameOverScreenRef.current.style.display = game.state === 'gameOver' ? 'flex' : 'none';
+        if (game.state === 'gameOver') {
+          if (gameOverScoreRef.current) gameOverScoreRef.current.textContent = String(game.score);
+          if (gameOverBestRef.current) gameOverBestRef.current.textContent = 'BEST  ' + game.highScore;
+          if (gameOverNewRef.current) gameOverNewRef.current.style.display = (game.score === game.highScore && game.score > 0) ? 'inline-block' : 'none';
+        }
+      }
+
+      function showCelebration(text, milestone) {
+        if (!celebrationRef.current) return;
+        const labelEl = celebrationRef.current.querySelector('[data-celebration-label]');
+        const crownEl = celebrationRef.current.querySelector('[data-celebration-crown]');
+        if (labelEl) {
+          labelEl.textContent = text;
+          if (text === 'SWISH!') {
+            labelEl.style.background = 'none';
+            labelEl.style.setProperty('-webkit-background-clip', 'border-box');
+            labelEl.style.backgroundClip = 'border-box';
+            labelEl.style.setProperty('-webkit-text-fill-color', BRAND.error);
+            labelEl.style.color = BRAND.error;
+            labelEl.style.textShadow = `0 0 22px ${hexToRgba(BRAND.error, 0.55)}`;
+          } else {
+            labelEl.style.background = BRAND_GRADIENT;
+            labelEl.style.setProperty('-webkit-background-clip', 'text');
+            labelEl.style.backgroundClip = 'text';
+            labelEl.style.setProperty('-webkit-text-fill-color', 'transparent');
+            labelEl.style.color = 'transparent';
+            labelEl.style.textShadow = `0 0 22px ${hexToRgba(BRAND.gradientStart, 0.45)}`;
+          }
+        }
+        if (crownEl) crownEl.style.display = milestone ? 'inline-block' : 'none';
+        celebrationRef.current.style.opacity = '1';
+        celebrationRef.current.style.transform = 'translate(-50%, -50%) scale(1.0)';
+        const id1 = setTimeout(() => {
+          if (celebrationRef.current) celebrationRef.current.style.transform = 'translate(-50%, -50%) scale(1.15)';
+        }, 30);
+        const id2 = setTimeout(() => {
+          if (celebrationRef.current) celebrationRef.current.style.opacity = '0';
+        }, 1100);
+        pendingTimeouts.push(id1, id2);
+      }
+
+      function spawnConfetti(x, y, z, count) {
+        for (let i = 0; i < count && confettiList.length < CONFETTI_MAX; i++) {
+          const c = confColors[Math.floor(Math.random() * confColors.length)];
+          confettiList.push({
+            x, y, z,
+            vx: (Math.random() - 0.5) * 4.0,
+            vy: 2 + Math.random() * 4.5,
+            vz: (Math.random() - 0.5) * 3.0,
+            life: 1.6 + Math.random() * 0.6,
+            maxLife: 2.2,
+            r: c[0], g: c[1], b: c[2],
+          });
+        }
+      }
+
+      function resetBall() {
+        ballState.pos.copy(ballState.startPos);
+        ballState.prevPos.copy(ballState.startPos);
+        ballState.vel.set(0, 0, 0);
+        ballState.spinSpeed = 0;
+        // Reset the sphere's orientation between shots so the ball starts
+        // each shot in a consistent pose rather than carrying over the
+        // accumulated tumble from the previous attempt.
+        ball.quaternion.identity();
+        game.crossedRim = false;
+        ballState.floorBounces = 0;
+        trailHistory.length = 0;
+      }
+
+      function startNewGame() {
+        game.score = 0;
+        game.streak = 0;
+        game.timer = 60;
+        hoopState.baseX = 0;
+        hoopState.baseZ = -2.0;
+        hoopState.x = 0;
+        hoopState.z = -2.0;
+        hoopState.y = 3.05;
+        hoopState.driftPhase = 0;
+        confettiList.length = 0;
+        game.celebration = null;
+        game.shake = 0;
+        resetBall();
+        game.state = 'aiming';
+        game.lastTime = performance.now();
+      }
+
+      function endGame() {
+        game.state = 'gameOver';
+        playBuzzer();
+        if (game.score > game.highScore) {
+          game.highScore = game.score;
+          try { localStorage.setItem('fr_hoops_highscore', String(game.highScore)); } catch (e) {}
+        }
+      }
+
+      function getPos(e) {
+        const r = canvas.getBoundingClientRect();
+        const t = (e.touches && e.touches[0]) ? e.touches[0] : e;
+        return { x: t.clientX - r.left, y: t.clientY - r.top };
+      }
+
+      function computeShotVelocity(start, current) {
+        const sdx = start.x - current.x;
+        const sdy = start.y - current.y;
+        const dragDown = -sdy;
+        if (dragDown < 22) return null;
+        const dragMag = Math.hypot(sdx, sdy);
+        const power = Math.min(dragMag / 220, 1);
+        const speed = 6.2 + power * 6.8;
+        const angleDeg = 62 - power * 22;
+        const angle = angleDeg * Math.PI / 180;
+        const vyMag = speed * Math.sin(angle);
+        const horizSpeed = speed * Math.cos(angle);
+        const aimFraction = sdx / Math.max(dragDown, 1);
+        const aimX = Math.max(-0.55, Math.min(0.55, aimFraction * 0.7));
+        const vz = -horizSpeed * Math.sqrt(Math.max(0, 1 - aimX * aimX));
+        const vx = horizSpeed * aimX;
+        return new THREE.Vector3(vx, vyMag, vz);
+      }
+
+      function onDown(e) {
+        e.preventDefault();
+        getAudio();
+        if (game.state === 'start' || game.state === 'gameOver') {
+          startNewGame();
+          updateHUD();
+          return;
+        }
+        if (game.state === 'aiming') {
+          const p = getPos(e);
+          game.aimStart = p;
+          game.aimCurrent = p;
+        }
+      }
+      function onMove(e) {
+        if (!game.aimStart) return;
+        e.preventDefault();
+        game.aimCurrent = getPos(e);
+      }
+      function onUp(e) {
+        if (!game.aimStart || !game.aimCurrent) {
+          game.aimStart = null; game.aimCurrent = null;
+          if (powerBarRef.current) powerBarRef.current.style.opacity = '0';
+          return;
+        }
+        e.preventDefault();
+        const v = computeShotVelocity(game.aimStart, game.aimCurrent);
+        if (v && game.state === 'aiming') {
+          ballState.vel.copy(v);
+          const horizDir = new THREE.Vector3(v.x, 0, v.z);
+          if (horizDir.lengthSq() > 0.0001) {
+            const cross = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), horizDir).normalize();
+            ballState.spinAxis.copy(cross);
+          } else {
+            ballState.spinAxis.set(1, 0, 0);
+          }
+          ballState.spinSpeed = v.length() * 1.2;
+          game.crossedRim = false;
+          game.state = 'flying';
+        }
+        game.aimStart = null;
+        game.aimCurrent = null;
+        if (powerBarRef.current) powerBarRef.current.style.opacity = '0';
+      }
+
+      canvas.addEventListener('pointerdown', onDown);
+      canvas.addEventListener('pointermove', onMove);
+      canvas.addEventListener('pointerup', onUp);
+      canvas.addEventListener('pointercancel', onUp);
+      canvas.addEventListener('pointerleave', onUp);
+      const preventTouch = (e) => e.preventDefault();
+      canvas.addEventListener('touchstart', preventTouch, { passive: false });
+      canvas.addEventListener('touchmove', preventTouch, { passive: false });
+
+      function onOverlayDown(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        getAudio();
+        if (game.state === 'start' || game.state === 'gameOver') {
+          startNewGame();
+          updateHUD();
+        }
+      }
+      const startEl = startScreenRef.current;
+      const gameOverEl = gameOverScreenRef.current;
+      if (startEl) {
+        startEl.addEventListener('pointerdown', onOverlayDown);
+        startEl.addEventListener('touchstart', preventTouch, { passive: false });
+      }
+      if (gameOverEl) {
+        gameOverEl.addEventListener('pointerdown', onOverlayDown);
+        gameOverEl.addEventListener('touchstart', preventTouch, { passive: false });
+      }
+
+      function resize() {
+        const w = container.clientWidth || 400;
+        const h = container.clientHeight || 600;
+        renderer.setSize(w, h, false);
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+      }
+      window.addEventListener('resize', resize);
+      const ro = new ResizeObserver(resize);
+      ro.observe(container);
+      resize();
+
+      const GRAVITY = 14.0;
+      const FLOOR_RESTITUTION = 0.75;
+      const BB_RESTITUTION = 0.45;
+      const POLE_RESTITUTION = 0.6;
+      const RIM_RESTITUTION = 0.55;
+      const TANGENTIAL_FRICTION = 0.7;
+      const tmpV = new THREE.Vector3();
+      const previewVel = new THREE.Vector3();
+
+      function reflectVelocity(vel, nx, ny, nz, restitution, tangFriction) {
+        const vn = vel.x * nx + vel.y * ny + vel.z * nz;
+        if (vn >= 0) return false;
+        const tx = vel.x - vn * nx;
+        const ty = vel.y - vn * ny;
+        const tz = vel.z - vn * nz;
+        vel.x = tx * tangFriction - vn * nx * restitution;
+        vel.y = ty * tangFriction - vn * ny * restitution;
+        vel.z = tz * tangFriction - vn * nz * restitution;
+        return true;
+      }
+
+      function aabbCollide(cx, cy, cz, hx, hy, hz, restitution, defaultNormal) {
+        const closestX = Math.max(cx - hx, Math.min(ballState.pos.x, cx + hx));
+        const closestY = Math.max(cy - hy, Math.min(ballState.pos.y, cy + hy));
+        const closestZ = Math.max(cz - hz, Math.min(ballState.pos.z, cz + hz));
+        const dx = ballState.pos.x - closestX;
+        const dy = ballState.pos.y - closestY;
+        const dz = ballState.pos.z - closestZ;
+        const distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq >= BALL_RADIUS * BALL_RADIUS) return false;
+        const dist = Math.sqrt(distSq);
+        let nx, ny, nz, sep;
+        if (dist < 1e-5) {
+          const dMinX = ballState.pos.x - (cx - hx);
+          const dMaxX = (cx + hx) - ballState.pos.x;
+          const dMinY = ballState.pos.y - (cy - hy);
+          const dMaxY = (cy + hy) - ballState.pos.y;
+          const dMinZ = ballState.pos.z - (cz - hz);
+          const dMaxZ = (cz + hz) - ballState.pos.z;
+          let minD = dMinX;
+          nx = -1; ny = 0; nz = 0;
+          if (dMaxX < minD) { minD = dMaxX; nx = 1; ny = 0; nz = 0; }
+          if (dMinY < minD) { minD = dMinY; nx = 0; ny = -1; nz = 0; }
+          if (dMaxY < minD) { minD = dMaxY; nx = 0; ny = 1; nz = 0; }
+          if (dMinZ < minD) { minD = dMinZ; nx = 0; ny = 0; nz = -1; }
+          if (dMaxZ < minD) { minD = dMaxZ; nx = 0; ny = 0; nz = 1; }
+          if (minD < 0) {
+            nx = defaultNormal[0];
+            ny = defaultNormal[1];
+            nz = defaultNormal[2];
+          }
+          sep = BALL_RADIUS + minD + 0.005;
+        } else {
+          nx = dx / dist;
+          ny = dy / dist;
+          nz = dz / dist;
+          sep = BALL_RADIUS - dist + 0.005;
+        }
+        ballState.pos.x += nx * sep;
+        ballState.pos.y += ny * sep;
+        ballState.pos.z += nz * sep;
+        return reflectVelocity(ballState.vel, nx, ny, nz, restitution, TANGENTIAL_FRICTION);
+      }
+
+      function updatePreview() {
+        if (game.state === 'aiming' && game.aimStart && game.aimCurrent) {
+          const v = computeShotVelocity(game.aimStart, game.aimCurrent);
+          if (v) {
+            previewVel.copy(v);
+            const startX = ballState.pos.x;
+            const startY = ballState.pos.y;
+            const startZ = ballState.pos.z;
+            const dt = 0.045;
+            for (let i = 0; i < PREVIEW_COUNT; i++) {
+              const t = (i + 1) * dt;
+              const px = startX + previewVel.x * t;
+              const py = startY + previewVel.y * t - 0.5 * GRAVITY * t * t;
+              const pz = startZ + previewVel.z * t;
+              previewPositions[i * 3] = px;
+              previewPositions[i * 3 + 1] = py;
+              previewPositions[i * 3 + 2] = pz;
+              if (py < 0 || pz < hoopState.z - 1.5) {
+                for (let j = i + 1; j < PREVIEW_COUNT; j++) {
+                  previewPositions[j * 3] = 9999;
+                  previewPositions[j * 3 + 1] = 9999;
+                  previewPositions[j * 3 + 2] = 9999;
+                }
+                break;
+              }
+            }
+            previewGeo.attributes.position.needsUpdate = true;
+            previewPoints.visible = true;
+            const sdy = game.aimStart.y - game.aimCurrent.y;
+            const sdx = game.aimStart.x - game.aimCurrent.x;
+            const power = Math.min(Math.hypot(sdx, sdy) / 200, 1);
+            if (powerBarRef.current && powerBarFillRef.current) {
+              powerBarRef.current.style.opacity = '1';
+              powerBarFillRef.current.style.width = `${power * 100}%`;
+              let col = Colors.success;
+              if (power > 0.66) col = BRAND.error;
+              else if (power > 0.33) col = Colors.warning;
+              powerBarFillRef.current.style.background = col;
+            }
+            return;
+          }
+        }
+        previewPoints.visible = false;
+      }
+
+      function updateTrail() {
+        if (game.state === 'flying') {
+          trailHistory.unshift({ x: ballState.pos.x, y: ballState.pos.y, z: ballState.pos.z, age: 0 });
+          if (trailHistory.length > TRAIL_COUNT) trailHistory.length = TRAIL_COUNT;
+        } else {
+          trailHistory.length = 0;
+        }
+        for (let i = 0; i < TRAIL_COUNT; i++) {
+          const p = trailHistory[i];
+          if (p) {
+            trailPositions[i * 3] = p.x;
+            trailPositions[i * 3 + 1] = p.y;
+            trailPositions[i * 3 + 2] = p.z;
+          } else {
+            trailPositions[i * 3] = 9999;
+            trailPositions[i * 3 + 1] = 9999;
+            trailPositions[i * 3 + 2] = 9999;
+          }
+        }
+        trailGeo.attributes.position.needsUpdate = true;
+      }
+
+      function updateConfetti(dt) {
+        for (let i = confettiList.length - 1; i >= 0; i--) {
+          const c = confettiList[i];
+          c.vy -= 9 * dt;
+          c.x += c.vx * dt;
+          c.y += c.vy * dt;
+          c.z += c.vz * dt;
+          c.life -= dt;
+          if (c.life <= 0 || c.y < -1) confettiList.splice(i, 1);
+        }
+        for (let i = 0; i < CONFETTI_MAX; i++) {
+          const c = confettiList[i];
+          if (c) {
+            confPos[i * 3] = c.x;
+            confPos[i * 3 + 1] = c.y;
+            confPos[i * 3 + 2] = c.z;
+            confCol[i * 3] = c.r;
+            confCol[i * 3 + 1] = c.g;
+            confCol[i * 3 + 2] = c.b;
+          } else {
+            confPos[i * 3] = 9999;
+            confPos[i * 3 + 1] = 9999;
+            confPos[i * 3 + 2] = 9999;
+          }
+        }
+        confettiGeo.attributes.position.needsUpdate = true;
+        confettiGeo.attributes.color.needsUpdate = true;
+      }
+
+      function checkScore() {
+        const dx = ballState.pos.x - hoopState.x;
+        const dz = ballState.pos.z - hoopState.z;
+        const horizDist = Math.hypot(dx, dz);
+
+        if (
+          !game.crossedRim &&
+          ballState.vel.y < 0 &&
+          ballState.prevPos.y > hoopState.y &&
+          ballState.pos.y <= hoopState.y &&
+          horizDist < RIM_RADIUS - BALL_RADIUS * 0.45
+        ) {
+          game.crossedRim = true;
+        }
+
+        if (
+          game.crossedRim &&
+          ballState.pos.y < hoopState.y - 0.35 &&
+          horizDist < RIM_RADIUS + 0.08
+        ) {
+          return true;
+        }
+        return false;
+      }
+
+      function checkRimCollision() {
+        if (game.crossedRim) return false;
+        const dx = ballState.pos.x - hoopState.x;
+        const dz = ballState.pos.z - hoopState.z;
+        const dy = ballState.pos.y - hoopState.y;
+        const horizDist = Math.hypot(dx, dz);
+        if (Math.abs(dy) > BALL_RADIUS + RIM_TUBE) return false;
+        const ringDist = Math.abs(horizDist - RIM_RADIUS);
+        if (ringDist > BALL_RADIUS + RIM_TUBE) return false;
+        const nx = dx / Math.max(horizDist, 0.0001);
+        const nz = dz / Math.max(horizDist, 0.0001);
+        const nearestX = hoopState.x + nx * RIM_RADIUS;
+        const nearestZ = hoopState.z + nz * RIM_RADIUS;
+        const toBallX = ballState.pos.x - nearestX;
+        const toBallY = dy;
+        const toBallZ = ballState.pos.z - nearestZ;
+        const toBallLen = Math.hypot(toBallX, toBallY, toBallZ);
+        if (toBallLen > BALL_RADIUS + RIM_TUBE) return false;
+        let normX, normY, normZ;
+        if (toBallLen < 1e-5) {
+          normX = 0; normY = 1; normZ = 0;
+        } else {
+          normX = toBallX / toBallLen;
+          normY = toBallY / toBallLen;
+          normZ = toBallZ / toBallLen;
+        }
+        const sep = (BALL_RADIUS + RIM_TUBE) - toBallLen + 0.005;
+        ballState.pos.x += normX * sep;
+        ballState.pos.y += normY * sep;
+        ballState.pos.z += normZ * sep;
+        return reflectVelocity(ballState.vel, normX, normY, normZ, RIM_RESTITUTION, TANGENTIAL_FRICTION);
+      }
+
+      function checkBackboardCollision() {
+        const bbCx = hoopState.x;
+        const bbCy = hoopState.y + 0.5;
+        const bbCz = hoopState.z - 0.30;
+        const bbHx = 0.9;
+        const bbHy = 0.525;
+        const bbHz = 0.02;
+        const defNormal = ballState.pos.z >= bbCz ? [0, 0, 1] : [0, 0, -1];
+        return aabbCollide(bbCx, bbCy, bbCz, bbHx, bbHy, bbHz, BB_RESTITUTION, defNormal);
+      }
+
+      function checkArmBackCollision() {
+        const cx = hoopState.x;
+        const cy = hoopState.y + 0.5;
+        const cz = hoopState.z - 0.37;
+        return aabbCollide(cx, cy, cz, 0.06, 0.06, 0.09, BB_RESTITUTION, [0, 0, -1]);
+      }
+
+      function checkPoleCollision() {
+        const poleX = hoopState.x;
+        const poleZ = hoopState.z - 0.45;
+        const poleRadius = 0.07;
+        const poleTopLocal = hoopState.y * 0.5 + 0.3 + 2.0;
+        const poleBottom = 0;
+        const poleTop = poleTopLocal;
+
+        const dx = ballState.pos.x - poleX;
+        const dz = ballState.pos.z - poleZ;
+        const horizDistSq = dx * dx + dz * dz;
+        const minDist = BALL_RADIUS + poleRadius;
+
+        if (ballState.pos.y >= poleBottom && ballState.pos.y <= poleTop) {
+          if (horizDistSq >= minDist * minDist) return false;
+          const horizDist = Math.sqrt(horizDistSq);
+          let nx, nz;
+          if (horizDist < 1e-5) {
+            nx = 0; nz = -1;
+          } else {
+            nx = dx / horizDist;
+            nz = dz / horizDist;
+          }
+          const sep = minDist - horizDist + 0.005;
+          ballState.pos.x += nx * sep;
+          ballState.pos.z += nz * sep;
+          return reflectVelocity(ballState.vel, nx, 0, nz, POLE_RESTITUTION, TANGENTIAL_FRICTION);
+        }
+
+        const capY = ballState.pos.y < poleBottom ? poleBottom : poleTop;
+        const dy = ballState.pos.y - capY;
+        const distSq = horizDistSq + dy * dy;
+        if (distSq >= minDist * minDist) return false;
+        const dist = Math.sqrt(distSq);
+        let nx, ny, nz;
+        if (dist < 1e-5) {
+          nx = 0; ny = ballState.pos.y >= capY ? 1 : -1; nz = 0;
+        } else {
+          nx = dx / dist; ny = dy / dist; nz = dz / dist;
+        }
+        const sep = minDist - dist + 0.005;
+        ballState.pos.x += nx * sep;
+        ballState.pos.y += ny * sep;
+        ballState.pos.z += nz * sep;
+        return reflectVelocity(ballState.vel, nx, ny, nz, POLE_RESTITUTION, TANGENTIAL_FRICTION);
+      }
+
+      const cameraOffset = new THREE.Vector3();
+
+      let raf = 0;
+      function frame(now) {
+        const dt = Math.min(0.05, (now - game.lastTime) / 1000);
+        game.lastTime = now;
+
+        if (game.state === 'flying' || game.state === 'aiming') {
+          game.timer -= dt;
+          if (game.timer <= 0) {
+            game.timer = 0;
+            endGame();
+          }
+        }
+
+        // Gentle hoop drift across the court. Side-to-side travel and a small
+        // depth oscillation give the new arena art subtle perspective scaling
+        // (sprites grow as they approach the camera and shrink as they recede).
+        if (game.state === 'flying' || game.state === 'aiming') {
+          hoopState.driftPhase += dt;
+        }
+        const driftX = Math.sin(hoopState.driftPhase * 0.55) * 1.2;
+        const driftZ = Math.sin(hoopState.driftPhase * 0.37 + 1.1) * 0.45;
+        hoopState.x = hoopState.baseX + driftX;
+        hoopState.z = hoopState.baseZ + driftZ;
+        setHoopPosition(hoopState.x, hoopState.y, hoopState.z);
+
+        if (game.state === 'flying') {
+          const speed = Math.hypot(ballState.vel.x, ballState.vel.y, ballState.vel.z);
+          const maxStep = BALL_RADIUS * 0.5;
+          const dispThisFrame = speed * dt;
+          const substeps = Math.max(1, Math.min(8, Math.ceil(dispThisFrame / maxStep)));
+          const subDt = dt / substeps;
+
+          let scored = false;
+          let bbHitThisFrame = false;
+          let rimHitThisFrame = false;
+          let poleHitThisFrame = false;
+          let armHitThisFrame = false;
+          let floorHitThisFrame = false;
+
+          for (let s = 0; s < substeps; s++) {
+            ballState.prevPos.copy(ballState.pos);
+            ballState.vel.y -= GRAVITY * subDt;
+            ballState.pos.x += ballState.vel.x * subDt;
+            ballState.pos.y += ballState.vel.y * subDt;
+            ballState.pos.z += ballState.vel.z * subDt;
+
+            if (checkScore()) {
+              scored = true;
+              break;
+            }
+
+            if (checkBackboardCollision()) bbHitThisFrame = true;
+            if (checkPoleCollision()) poleHitThisFrame = true;
+            if (checkArmBackCollision()) armHitThisFrame = true;
+            if (checkRimCollision()) rimHitThisFrame = true;
+
+            if (ballState.pos.y < BALL_RADIUS && ballState.vel.y < 0) {
+              ballState.pos.y = BALL_RADIUS;
+              ballState.vel.y = -ballState.vel.y * FLOOR_RESTITUTION;
+              ballState.vel.x *= TANGENTIAL_FRICTION;
+              ballState.vel.z *= TANGENTIAL_FRICTION;
+              ballState.floorBounces += 1;
+              floorHitThisFrame = true;
+              if (Math.abs(ballState.vel.y) < 1.5) {
+                ballState.vel.set(0, 0, 0);
+              }
+            }
+          }
+
+          if (scored) {
+            game.streak += 1;
+            const isOnFire = game.streak >= 5;
+            const isHot = game.streak >= 3;
+            const mult = isOnFire ? 3 : isHot ? 2 : 1;
+            game.score += 2 * mult;
+            let text = 'SWISH!';
+            if (game.timer <= 10) text = 'CLUTCH!';
+            else if (isOnFire) text = 'ON FIRE!';
+            else if (isHot) text = 'NOTHING BUT NET';
+            showCelebration(text, isHot || isOnFire || game.timer <= 10);
+            spawnConfetti(hoopState.x, hoopState.y - 0.2, hoopState.z, isOnFire ? 130 : isHot ? 60 : 28);
+            playSwoosh();
+            resetBall();
+            game.state = 'aiming';
+          } else {
+            const anyHardHit = bbHitThisFrame || armHitThisFrame || poleHitThisFrame;
+            if (anyHardHit) {
+              game.shake = Math.max(game.shake, 0.06);
+            }
+            if (rimHitThisFrame) {
+              game.shake = Math.max(game.shake, 0.10);
+            }
+            if (anyHardHit || rimHitThisFrame) {
+              playClank();
+            }
+          }
+
+          if (
+            !scored &&
+            game.state === 'flying' &&
+            ballState.floorBounces >= 1 &&
+            !floorHitThisFrame
+          ) {
+            if (game.streak > 0 && !game.crossedRim) game.streak = 0;
+            resetBall();
+            game.state = 'aiming';
+          }
+
+          if (
+            ballState.pos.y < -2 ||
+            Math.abs(ballState.pos.x) > 9 ||
+            ballState.pos.z < -8 ||
+            ballState.pos.z > 8 ||
+            (Math.abs(ballState.vel.x) + Math.abs(ballState.vel.y) + Math.abs(ballState.vel.z) < 0.4 && ballState.pos.y <= BALL_RADIUS + 0.02)
+          ) {
+            if (game.streak > 0 && !game.crossedRim) game.streak = 0;
+            resetBall();
+            if (game.state === 'flying') game.state = 'aiming';
+          }
+
+          ballState.spinSpeed *= 0.995;
+        }
+
+        ball.position.copy(ballState.pos);
+        ballShadow.position.x = ballState.pos.x;
+        ballShadow.position.z = ballState.pos.z;
+        const shadowScale = Math.max(0.5, 1 - ballState.pos.y * 0.08);
+        ballShadow.scale.setScalar(shadowScale);
+        ballShadow.material.opacity = Math.max(0.08, 0.35 - ballState.pos.y * 0.04);
+
+        if (ballState.spinSpeed > 0.01) {
+          // Apply a true 3D rotation each frame so the basketball seams
+          // visibly tumble in world space. The spin axis is derived from the
+          // shot direction (cross of world-up with the horizontal velocity)
+          // so the ball rotates the way a real basketball does after release.
+          const spinAngle = ballState.spinSpeed * dt;
+          if (ballState.spinAxis.lengthSq() > 0.0001) {
+            spinQuat.setFromAxisAngle(ballState.spinAxis, spinAngle);
+            ball.quaternion.premultiply(spinQuat);
+          }
+        }
+
+        updatePreview();
+        updateTrail();
+        updateConfetti(dt);
+
+        game.shake *= 0.86;
+        cameraOffset.set(
+          (Math.random() - 0.5) * game.shake,
+          (Math.random() - 0.5) * game.shake,
+          0
+        );
+        camera.position.set(0 + cameraOffset.x, camBaseY + cameraOffset.y, camBaseZ);
+        camera.lookAt(camLookAt);
+
+        rimLight.intensity = 0.7 + (game.streak >= 3 ? 0.6 : 0) + (game.streak >= 5 ? 0.6 : 0);
+        rimLight.color.setHex(game.streak >= 5 ? hexToInt(BRAND.gradientEnd) : hexToInt(BRAND.gradientStart));
+
+        updateHUD();
+        // The arena photo is rendered behind the canvas as an HTML <img>
+        // (see JSX). The canvas itself is transparent, so we just draw the
+        // perspective scene (hoop sprite, basketball, effects) on top.
+        renderer.render(scene, camera);
+        raf = requestAnimationFrame(frame);
+      }
+
+      raf = requestAnimationFrame(frame);
+
+      cleanupFns.push(() => {
+        cancelAnimationFrame(raf);
+        canvas.removeEventListener('pointerdown', onDown);
+        canvas.removeEventListener('pointermove', onMove);
+        canvas.removeEventListener('pointerup', onUp);
+        canvas.removeEventListener('pointercancel', onUp);
+        canvas.removeEventListener('pointerleave', onUp);
+        canvas.removeEventListener('touchstart', preventTouch);
+        canvas.removeEventListener('touchmove', preventTouch);
+        if (startEl) {
+          startEl.removeEventListener('pointerdown', onOverlayDown);
+          startEl.removeEventListener('touchstart', preventTouch);
+        }
+        if (gameOverEl) {
+          gameOverEl.removeEventListener('pointerdown', onOverlayDown);
+          gameOverEl.removeEventListener('touchstart', preventTouch);
+        }
+        window.removeEventListener('resize', resize);
+        try { ro.disconnect(); } catch (e) {}
+        for (let i = 0; i < pendingTimeouts.length; i++) clearTimeout(pendingTimeouts[i]);
+        try { if (audioCtx) audioCtx.close(); } catch (e) {}
+        audioCtx = null;
+        try { renderer.dispose(); } catch (e) {}
+        try { if (hoopTex) hoopTex.dispose(); } catch (e) {}
+        try { if (ballTex) ballTex.dispose(); } catch (e) {}
+        scene.traverse((obj) => {
+          if (obj.geometry) obj.geometry.dispose && obj.geometry.dispose();
+          if (obj.material) {
+            if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose && m.dispose());
+            else obj.material.dispose && obj.material.dispose();
+          }
+        });
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+      for (let i = 0; i < pendingImportTimeouts.length; i++) {
+        try { clearTimeout(pendingImportTimeouts[i]); } catch (e) {}
+      }
+      for (let i = 0; i < cleanupFns.length; i++) {
+        try { cleanupFns[i](); } catch (e) {}
+      }
+    };
+  }, []);
+
+  return (
+    <div
+      ref={containerRef}
+      style={{
+        position: 'relative',
+        width: '100%',
+        height: '100%',
+        overflow: 'hidden',
+        background: BRAND.bg,
+      }}
+    >
+      <RNImage
+        source={ARENA_BG_IMG}
+        resizeMode="cover"
+        accessibilityLabel=""
+        accessible={false}
+        style={{
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          width: '100%',
+          height: '100%',
+          zIndex: 0,
+        }}
+      />
+      <canvas
+        ref={canvasRef}
+        style={{
+          display: 'block',
+          position: 'relative',
+          width: '100%',
+          height: '100%',
+          touchAction: 'none',
+          background: 'transparent',
+          zIndex: 1,
+        }}
+      />
+
+      <div
+        ref={pressureRef}
+        style={{
+          position: 'absolute',
+          inset: 0,
+          pointerEvents: 'none',
+          background: `radial-gradient(ellipse at center, transparent 40%, ${hexToRgba(BRAND.error, 0.45)} 100%)`,
+          opacity: 0,
+          transition: 'opacity 0.18s linear',
+        }}
+      />
+
+      <div
+        style={{
+          position: 'absolute',
+          top: 12,
+          left: 12,
+          right: 12,
+          padding: '10px 14px',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: 10,
+          background: hexToRgba(BRAND.card, 0.55),
+          backdropFilter: 'blur(14px) saturate(160%)',
+          WebkitBackdropFilter: 'blur(14px) saturate(160%)',
+          borderRadius: 14,
+          border: `1px solid ${hexToRgba(BRAND.text, 0.08)}`,
+          boxShadow: `0 4px 18px ${hexToRgba(BRAND.bg, 0.35)}`,
+          pointerEvents: 'none',
+          fontFamily: BRAND_FONT_BODY,
+          overflow: 'hidden',
+        }}
+      >
+        <div
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            right: 0,
+            height: 2,
+            background: BRAND_GRADIENT,
+            opacity: 0.95,
+          }}
+        />
+        <div style={{ textAlign: 'left' }}>
+          <div ref={hudScoreRef} style={{ color: BRAND.text, fontSize: 24, fontWeight: 900, lineHeight: 1, fontFamily: BRAND_FONT_DISPLAY, letterSpacing: 1 }}>0</div>
+          <div style={{ color: hexToRgba(BRAND.text, 0.55), fontSize: 10, fontWeight: 700, marginTop: 3, letterSpacing: 1.5 }}>SCORE</div>
+        </div>
+        <div style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <div style={{ display: 'flex', opacity: 0.95 }}>
+              <CrownIcon size={14} />
+            </div>
+            <div ref={hudBestRef} style={{ color: BRAND.gold, fontSize: 11, fontWeight: 800, letterSpacing: 1.2 }}>BEST  0</div>
+          </div>
+          <div ref={hudStreakRef} style={{ color: BRAND.primary, fontSize: 13, fontWeight: 800, letterSpacing: 1, display: 'none' }}></div>
+        </div>
+        <div style={{ textAlign: 'right' }}>
+          <div ref={hudTimerRef} style={{ color: BRAND.text, fontSize: 24, fontWeight: 900, lineHeight: 1, fontFamily: BRAND_FONT_DISPLAY, letterSpacing: 1 }}>0:60</div>
+          <div style={{ color: hexToRgba(BRAND.text, 0.55), fontSize: 10, fontWeight: 700, marginTop: 3, letterSpacing: 1.5 }}>TIME</div>
+        </div>
+      </div>
+
+      <div
+        ref={powerBarRef}
+        style={{
+          position: 'absolute',
+          left: 24,
+          right: 24,
+          bottom: 22,
+          height: 10,
+          background: hexToRgba(BRAND.card, 0.55),
+          backdropFilter: 'blur(10px)',
+          WebkitBackdropFilter: 'blur(10px)',
+          borderRadius: 6,
+          border: `1px solid ${hexToRgba(BRAND.text, 0.10)}`,
+          opacity: 0,
+          pointerEvents: 'none',
+          overflow: 'hidden',
+          transition: 'opacity 0.12s linear',
+        }}
+      >
+        <div
+          ref={powerBarFillRef}
+          style={{
+            height: '100%',
+            width: '0%',
+            background: BRAND_GRADIENT,
+            borderRadius: 6,
+            transition: 'width 0.05s linear, background 0.12s linear',
+          }}
+        />
+      </div>
+
+      <div
+        ref={celebrationRef}
+        style={{
+          position: 'absolute',
+          left: '50%',
+          top: '40%',
+          transform: 'translate(-50%, -50%) scale(1)',
+          pointerEvents: 'none',
+          fontFamily: BRAND_FONT_DISPLAY,
+          fontWeight: 900,
+          fontSize: 44,
+          opacity: 0,
+          transition: 'opacity 0.4s linear, transform 0.5s cubic-bezier(0.34, 1.56, 0.64, 1)',
+          letterSpacing: 3,
+          whiteSpace: 'nowrap',
+          display: 'flex',
+          alignItems: 'center',
+          gap: 12,
+        }}
+      >
+        <div
+          data-celebration-crown
+          style={{
+            display: 'none',
+            filter: `drop-shadow(0 0 12px ${hexToRgba(BRAND.gold, 0.85)})`,
+          }}
+        >
+          <CrownIcon size={40} />
+        </div>
+        <span
+          data-celebration-label
+          style={{
+            background: BRAND_GRADIENT,
+            WebkitBackgroundClip: 'text',
+            backgroundClip: 'text',
+            WebkitTextFillColor: 'transparent',
+            color: 'transparent',
+            textShadow: `0 0 22px ${hexToRgba(BRAND.gradientStart, 0.45)}`,
+          }}
+        ></span>
+      </div>
+
+      <div
+        ref={startScreenRef}
+        style={{
+          position: 'absolute',
+          inset: 0,
+          backgroundColor: BRAND.bg,
+          backgroundImage: `radial-gradient(ellipse at center, ${shadeRgba(BRAND.gradientEnd, -180, 0.88)} 0%, ${hexToRgba(BRAND.bg, 0.92)} 100%)`,
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          fontFamily: BRAND_FONT_BODY,
+          color: BRAND.text,
+          padding: 24,
+          textAlign: 'center',
+          pointerEvents: 'auto',
+          cursor: 'pointer',
+          touchAction: 'none',
+          userSelect: 'none',
+          WebkitUserSelect: 'none',
+          WebkitTapHighlightColor: 'transparent',
+        }}
+      >
+        <div
+          style={{
+            position: 'relative',
+            background: hexToRgba(BRAND.card, 0.96),
+            border: `1px solid ${hexToRgba(BRAND.text, 0.08)}`,
+            borderRadius: 22,
+            padding: '28px 26px 26px',
+            maxWidth: 340,
+            width: '100%',
+            boxShadow: `0 20px 60px ${hexToRgba(BRAND.bg, 0.55)}`,
+            overflow: 'hidden',
+          }}
+        >
+          <div style={{ position: 'absolute', top: 0, left: 0, right: 0, height: 3, background: BRAND_GRADIENT }} />
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'center',
+              marginBottom: 12,
+              filter: `drop-shadow(0 4px 14px ${hexToRgba(BRAND.primary, 0.55)})`,
+            }}
+          >
+            {HOOP_LOGO_URI ? (
+              <img
+                src={HOOP_LOGO_URI}
+                alt="Hoop It Up"
+                style={{ width: 216, height: 216, objectFit: 'contain' }}
+                draggable={false}
+              />
+            ) : (
+              <CrownIcon size={56} />
+            )}
+          </div>
+          <div
+            style={{
+              fontFamily: BRAND_FONT_DISPLAY,
+              fontWeight: 900,
+              fontSize: 30,
+              lineHeight: 1,
+              marginTop: 6,
+              letterSpacing: 6,
+              background: BRAND_GRADIENT,
+              WebkitBackgroundClip: 'text',
+              backgroundClip: 'text',
+              WebkitTextFillColor: 'transparent',
+              color: 'transparent',
+            }}
+          >
+            HOOP IT UP
+          </div>
+          <div style={{ marginTop: 8, fontSize: 11, color: BRAND.primary, letterSpacing: 2.5, fontWeight: 700 }}>3D EDITION</div>
+
+          <div
+            style={{
+              marginTop: 22,
+              padding: '14px 22px',
+              borderRadius: 12,
+              background: BRAND_GRADIENT,
+              boxShadow: `0 8px 22px ${hexToRgba(BRAND.gradientEnd, 0.35)}`,
+              fontWeight: 800,
+              fontSize: 14,
+              letterSpacing: 1.5,
+              color: BRAND.text,
+              display: 'inline-block',
+            }}
+          >
+            TAP TO START
+          </div>
+
+          <div style={{ marginTop: 18, fontSize: 12, color: hexToRgba(BRAND.text, 0.65), lineHeight: 1.55 }}>
+            Drag back from the ball and release to shoot.
+          </div>
+          <div style={{ marginTop: 4, fontSize: 12, color: hexToRgba(BRAND.text, 0.65), lineHeight: 1.55 }}>
+            60 seconds. Streaks multiply your score.
+          </div>
+        </div>
+      </div>
+
+      <div
+        ref={gameOverScreenRef}
+        style={{
+          position: 'absolute',
+          inset: 0,
+          backgroundColor: BRAND.bg,
+          backgroundImage: `radial-gradient(ellipse at center, ${shadeRgba(BRAND.gradientEnd, -180, 0.92)} 0%, ${hexToRgba(BRAND.bg, 0.95)} 100%)`,
+          display: 'none',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          fontFamily: BRAND_FONT_BODY,
+          color: BRAND.text,
+          padding: 24,
+          textAlign: 'center',
+          pointerEvents: 'auto',
+          cursor: 'pointer',
+          touchAction: 'none',
+          userSelect: 'none',
+          WebkitUserSelect: 'none',
+          WebkitTapHighlightColor: 'transparent',
+        }}
+      >
+        <div
+          style={{
+            position: 'relative',
+            background: hexToRgba(BRAND.card, 0.97),
+            border: `1px solid ${hexToRgba(BRAND.text, 0.08)}`,
+            borderRadius: 22,
+            padding: '26px 26px 24px',
+            maxWidth: 340,
+            width: '100%',
+            boxShadow: `0 20px 60px ${hexToRgba(BRAND.bg, 0.6)}`,
+            overflow: 'hidden',
+          }}
+        >
+          <div style={{ position: 'absolute', top: 0, left: 0, right: 0, height: 3, background: BRAND_GRADIENT }} />
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'center',
+              marginBottom: 10,
+              filter: `drop-shadow(0 4px 12px ${hexToRgba(BRAND.primary, 0.5)})`,
+            }}
+          >
+            {HOOP_LOGO_URI ? (
+              <img
+                src={HOOP_LOGO_URI}
+                alt="Hoop It Up"
+                style={{ width: 162, height: 162, objectFit: 'contain' }}
+                draggable={false}
+              />
+            ) : (
+              <CrownIcon size={36} />
+            )}
+          </div>
+          <div style={{ fontFamily: BRAND_FONT_DISPLAY, fontWeight: 900, fontSize: 32, color: BRAND.text, letterSpacing: 3 }}>GAME OVER</div>
+          <div style={{ fontWeight: 700, fontSize: 11, color: BRAND.primary, marginTop: 4, letterSpacing: 2 }}>HOOP IT UP</div>
+          <div
+            ref={gameOverScoreRef}
+            style={{
+              fontFamily: BRAND_FONT_DISPLAY,
+              fontSize: 78,
+              fontWeight: 900,
+              marginTop: 14,
+              lineHeight: 1,
+              background: BRAND_GRADIENT,
+              WebkitBackgroundClip: 'text',
+              backgroundClip: 'text',
+              WebkitTextFillColor: 'transparent',
+              color: 'transparent',
+              textShadow: `0 0 22px ${hexToRgba(BRAND.gradientStart, 0.35)}`,
+            }}
+          >
+            0
+          </div>
+          <div style={{ fontWeight: 700, fontSize: 13, color: BRAND.gold, marginTop: 6, display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 6, letterSpacing: 1.2 }}>
+            <div style={{ display: 'flex' }}>
+              <CrownIcon size={16} />
+            </div>
+            <span ref={gameOverBestRef}>BEST  0</span>
+            <span
+              ref={gameOverNewRef}
+              style={{
+                marginLeft: 6,
+                padding: '2px 8px',
+                borderRadius: 999,
+                background: BRAND_GRADIENT,
+                color: BRAND.text,
+                fontSize: 10,
+                fontWeight: 800,
+                letterSpacing: 1.4,
+                display: 'none',
+              }}
+            >
+              NEW!
+            </span>
+          </div>
+          <div
+            style={{
+              marginTop: 22,
+              padding: '14px 22px',
+              borderRadius: 12,
+              background: BRAND_GRADIENT,
+              boxShadow: `0 8px 22px ${hexToRgba(BRAND.gradientEnd, 0.35)}`,
+              fontWeight: 800,
+              fontSize: 14,
+              letterSpacing: 1.5,
+              color: BRAND.text,
+              display: 'inline-block',
+            }}
+          >
+            TAP TO PLAY AGAIN
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default function BasketballGame3D() {
+  const { gameplayBackgroundUrl } = useGameplayVisuals('fr_hoops');
+  if (Platform.OS !== 'web') {
+    return (
+      <View style={styles.fallback}>
+        {gameplayBackgroundUrl ? (
+          <RNImage
+            source={{ uri: gameplayBackgroundUrl }}
+            style={StyleSheet.absoluteFill}
+            resizeMode="cover"
+          />
+        ) : null}
+        <Text style={styles.fallbackTitle}>HOOP IT UP</Text>
+        <Text style={styles.fallbackText}>
+          The 3D mini-game runs on the web preview.{'\n'}Open the app in a browser to play.
+        </Text>
+      </View>
+    );
+  }
+  return (
+    <View style={{ flex: 1 }}>
+      {gameplayBackgroundUrl ? (
+        <RNImage
+          source={{ uri: gameplayBackgroundUrl }}
+          style={StyleSheet.absoluteFill}
+          resizeMode="cover"
+        />
+      ) : null}
+      <Web3DBasketballGame />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  fallback: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+  },
+  fallbackTitle: {
+    fontSize: 22,
+    fontFamily: 'Montserrat_900Black',
+    color: BRAND.primary,
+    letterSpacing: 2,
+    marginBottom: 12,
+  },
+  fallbackText: {
+    fontSize: 14,
+    fontFamily: 'Montserrat_400Regular',
+    color: hexToRgba(BRAND.text, 0.7),
+    textAlign: 'center',
+    lineHeight: 22,
+  },
+});
